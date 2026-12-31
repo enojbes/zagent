@@ -8,7 +8,7 @@ No dependencies. Node 24 or newer.
 npm test
 ```
 
-65 tests. The interesting ones are `test/router.test.mjs`, where `hostOf` is
+78 tests. The interesting ones are `test/router.test.mjs`, where `hostOf` is
 checked against the platform URL parser over a corpus,
 `test/session.test.mjs`, where the whole lifecycle runs against a stubbed
 `fetch` with mocked timers, and `test/main.test.mjs`, which stubs the
@@ -37,12 +37,13 @@ npm run e2e
 
 Loads the extension into a headless Firefox and asserts on bytes Firefox
 actually puts on the wire. A loopback listener stands in for the agents, so this
-needs neither Hola nor a trusted certificate. Fifteen checks, including that the
+needs neither Hola nor a trusted certificate. Nineteen checks, including that the
 chain makes Firefox connect to the host and port the router named, that it steps
 over a dead first entry to get there, that `type: "https"` really does mean TLS
 to the proxy (first bytes are a ClientHello, SNI is the agent hostname), that a
 disarmed extension never touches the tunnel, that fail-closed refuses a request
-which would otherwise have succeeded, and that the panel renders without errors.
+which would otherwise have succeeded, that an agent asking for credentials gets
+them exactly once, and that the panel renders without errors.
 
 The listener kills every connection it accepts, which is what makes "this
 request answered" a sound proof that it did not go through the tunnel.
@@ -68,18 +69,16 @@ The first measures every exit type for every country given: agent type, vendor,
 port, exit address, connect latency. The second takes one agent and tries every
 port in the map, with and without credentials.
 
-Both reuse a single identity, because minting one per combination is the burst
-that causes blocks, and the first refuses to run at all while blocked. Even so,
-running them back to back is enough to get an address blocked for hours. That is
-how the September 2026 numbers in the README were produced, and it cost a block
-to produce them.
-
+Both reuse a single identity, and the first refuses to run at all while blocked.
+Even so, running them back to back is enough to get an address blocked for hours,
+which is what the September 2026 numbers in the README cost.
 
 ```bash
 node tools/capture-popup.mjs
 ```
 
-Regenerates `docs/img`. Firefox's `--screenshot` fires at load and the panel
+Regenerates `docs/img`. Name other states, `blocked` or `empty` for instance, and
+set `OUT_DIR` to look at those without adding them to the docs. Firefox's `--screenshot` fires at load and the panel
 renders after an await, so this renders first, posts the settled markup back,
 and shoots that.
 

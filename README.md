@@ -34,7 +34,6 @@ no cookies and changes no fingerprint, so sites that knew you still do.
 for anyone, on any setting. This is a proxy client, not Hola's peer client, so
 it contains no code that could carry a stranger's traffic.
 
-
 ## Install
 
 Download the XPI from the [latest release](https://github.com/enojbes/zagent/releases/latest)
@@ -56,47 +55,43 @@ restart.
 
 ## Choosing an exit
 
-Five options, and **Datacenter is the answer**. The other four were measured in
-September 2026 across Türkiye, the United States, Brazil and Japan, and the
-results are not what the names suggest.
+There are five exit types, and **Datacenter is the one to use**. I tried all
+five in Türkiye, the United States, Brazil and Japan in September 2026, one
+attempt each. That is a small sample, so read it as a hint and not as a
+guarantee.
 
-| Exit | tr | us | br | jp | Where it actually came out |
+| Exit | tr | us | br | jp | Who runs the server |
 | --- | :-: | :-: | :-: | :-: | --- |
 | **Datacenter** | ✓ | ✓ | ✓ | ✓ | Radore, DigitalOcean, Hivelocity, Vultr |
-| Peer port | ✓ | ✓ | ✓ | ✓ | Same provider as Datacenter, often the same address |
+| Peer port | ✓ | ✓ | ✓ | ✓ | The same company as Datacenter each time |
 | Datacenter pool | — | ✓ | ✓ | — | DigitalOcean, Hivelocity |
-| Residential pool | — | ✓ | ✓ | — | Vultr. A datacenter, despite the name |
+| Residential pool | — | ✓ | ✓ | — | Vultr, so not residential |
 | Virtual pool | — | — | ✓ | — | Hivelocity |
 
-**Every exit is a datacenter.** Not one of the twenty measurements landed on a
-consumer ISP, and `agent_types` came back as `hola` every time, never a peer or
-residential type. The likeliest explanation is that the residential pool is a
-paid product and the free tier falls back to hosting, but that is a guess. The
-measurement is not.
+A dash means Hola had no server to offer. That happened in 7 of the 20 attempts.
+**The other 13 all came out at a hosting company**, never at a home connection,
+according to ipinfo.io. I do not know why "Residential" is not. A likely reason
+is that the real thing is only for paying customers.
 
-The warning this README used to carry, that Residential and Peer route you
-through a stranger's home connection, was describing something that does not
-happen here. It came from `hola-proxy`'s documentation rather than from testing,
-and testing it showed otherwise.
+Two limits apply whichever you choose. Hola refuses about 195 domains, mostly
+webmail, so those fail while the tunnel is up; add them to the list of hosts to
+never tunnel. And an exit in Türkiye comes with Turkish website blocks. It is a
+Turkish address, not a freer one.
 
-Ports turn out not to matter either. On a Turkish agent, `direct`, `peer`,
-`trial` and `trial_peer` all returned the identical address, and the agent
-accepted a `CONNECT` with **no credentials at all**. Only the `hola` port
-answered differently, with `403 Forbidden Host`.
+## If Hola blocks your address
 
-Measure it yourself, and mind that this is exactly the burst that gets an
-address blocked:
+Hola temporarily blocks an address that signs up as a new user too often in a
+short time. Around six times in ten minutes was enough. A block can last hours.
 
-```bash
-node tools/probe-types.mjs tr us br jp   # one identity, every type
-node tools/probe-ports.mjs tr            # every port on one agent
-```
+Zagent signs up once per Firefox session and avoids doing it again, so normal
+use should not get you there. If it happens anyway:
 
-Two limits apply whichever you choose. Hola blocks about 195 domains at the
-proxy, mostly webmail, so those fail while the tunnel is up; add them to the
-bypass list. And exiting through Turkey means inheriting Turkish ISP blocks. It
-is a Turkish address, not a freer one.
-
+- A tunnel that is already up usually keeps working, but that is up to Hola's
+  servers and not guaranteed.
+- Countries you already used since starting Firefox still connect.
+- New countries have to wait. The panel shows when it tries again.
+- On a different network you are not blocked. Press *Reconnect now* under
+  *Advanced* after switching.
 
 ## What the panel is telling you
 
@@ -108,12 +103,12 @@ happening to your traffic. They diverge exactly when it matters.
 | **Off** | Traffic is going out on your own address |
 | **Connecting** | Traffic is held until the tunnel is up |
 | **Connected** | Country, and the agent carrying it |
-| **Connected**, amber | Working, but Hola could not be reached to refresh it |
+| **Connected**, amber | Working, but the last request to Hola failed. The text says why, and whether you are still on the previous country |
 | **Traffic blocked** | Fail-closed is on and there is no tunnel. Requests fail |
 | **Not protected** | Fail-closed is off and there is no tunnel. You are exposed |
 
-*Try now* appears only when a retry could help, and stays hidden during a Hola
-block, because retrying through a block is what causes blocks.
+*Try now* appears only when asking again right away could help. It cannot lift a
+block, or produce a server Hola does not have.
 
 *Verify* asks ipinfo.io what address it sees, and forgets the answer as soon as
 the agent chain changes so it cannot go stale. It is the only thing here that
@@ -147,17 +142,17 @@ names at the agent and leak nothing. Prefetch resolves them locally in advance,
 where your ISP sees them.
 
 **Never tunnel these hosts.** One per line; an entry covers its subdomains.
-Loopback, RFC 1918 and link-local always skip the tunnel and are not part of
-this list.
+Anything on your own network, such as your router or a NAS, always skips the
+tunnel and does not need to be listed.
 
 ## Under the hood
 
-Roughly 1,350 lines, 12 shipped files, no dependencies. The per-request decision
-costs 237ns and allocates nothing.
+Roughly 1,500 lines of code, 12 shipped files, no dependencies. Deciding where a
+request goes takes a fraction of a microsecond.
 
 [docs/internals.md](docs/internals.md) covers the Hola handshake, the hot path,
-how fail-closed actually works in Gecko, why this is Manifest V2, and why Hola
-will block your address if you click around too fast.
+how fail-closed actually works in Gecko, why this is Manifest V2, and what
+happens when Hola says no.
 
 [docs/development.md](docs/development.md) covers the test suite, the two
 browser harnesses, and cutting a release.
