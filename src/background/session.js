@@ -1,103 +1,126 @@
 /**
- * Owns the tunnel lifecycle: identity, handshake, retry, rotation, teardown. It
- * is the only writer of the router's route, and it keeps the previous route
- * serving traffic while a replacement handshake is in flight.
+ * Owns the tunnel lifecycle: identity, handshake, retry, recovery, teardown. It
+ * is the only writer of the router's route.
  *
- * The Hola identity outlives a country switch on purpose. Only `zgettunnels`
- * needs to run again when the country changes, and minting identities in a
- * burst is what gets an IP temporarily banned.
+ * Two rules shape most of it.
  *
- * @typedef {"off" | "connecting" | "on" | "error"} Status
+ * Hola blocks an address that mints identities in a burst, about six in ten
+ * minutes, so nothing here mints one as a side effect of an ordinary failure.
+ * An identity is replaced only when Hola says its key is spent.
  *
- * `state` reports what is carrying traffic. `wanted` holds what the user asked
- * for. Keeping them apart is what stops the panel claiming a country the tunnel
- * is not actually using, which it did while those two were one field.
+ * And `state` reports what is carrying traffic while `wanted` holds what the
+ * user asked for. Keeping them apart is what stops the panel claiming a country
+ * the tunnel is not using.
+ *
+ * @typedef {{ country: string, proxyType: import("./settings.js").ProxyType }} Target
+ *
+ * @typedef {"offline" | import("./hola.js").Problem} Problem "offline" means Hola never answered.
  *
  * @typedef {object} State
- * @property {Status} status
+ * @property {"off" | "connecting" | "on" | "error"} status
  * @property {string} country
  * @property {import("./settings.js").ProxyType} proxyType
- * @property {string | null} error
- * @property {boolean} fatal     Retrying will not help; the user has to change something.
- * @property {boolean} stale     Connected, but the last refresh failed.
+ * @property {Problem | null} problem  Why the last attempt failed, if it did.
+ * @property {boolean} stale     Connected, but the last attempt to reach Hola failed.
  * @property {string[]} agents   Agent hostnames currently in the chain.
  * @property {number | null} retryAt Epoch ms of the next scheduled attempt.
- * @property {number} since      Epoch ms of the last status change.
  */
 
 import * as hola from "./hola.js";
 import * as router from "./router.js";
 
-const RETRY_BASE_MS = 3_000;
-const RETRY_MAX_MS = 5 * 60_000;
+const MINUTE = 60_000;
 const HANDSHAKE_TIMEOUT_MS = 30_000;
 
 /**
- * A block outlasts its first cooldown by a lot. One observed block was still in
- * place two hours after the burst that caused it, so each further block doubles
- * the wait rather than polling every five minutes for an afternoon.
+ * First wait and ceiling per kind of failure, doubling in between. Only a request
+ * that never arrived is worth repeating within seconds. Everything else is Hola
+ * answering, and asking again quickly gets the same answer and counts against us.
  */
-const BLOCK_MAX_MS = 60 * 60_000;
+const RETRY = {
+  offline: { base: 3_000, max: 5 * MINUTE },
+  failed: { base: MINUTE, max: 60 * MINUTE },
+  rejected: { base: MINUTE, max: 60 * MINUTE },
+  empty: { base: 10 * MINUTE, max: 60 * MINUTE },
+  blocked: { base: 5 * MINUTE, max: 60 * MINUTE },
+};
+
+/** A key younger than this is not spent, so a new identity would be refused too. */
+const IDENTITY_MIN_AGE_MS = 10 * MINUTE;
+
+/** How long a fetched agent list is trusted without asking again. */
+const KNOWN_TTL_MS = 12 * 60 * MINUTE;
+
+/** Automatic recoveries start this far apart and double, up to an hour. */
+const RECOVER_BASE_MS = MINUTE;
+const RECOVER_MAX_MS = 60 * MINUTE;
+
+/** @type {State} */
+const OFF = { status: "off", country: "", proxyType: "direct", problem: null, stale: false, agents: [], retryAt: null };
+
+const keyOf = (target) => `${target.country}/${target.proxyType}`;
+const hostsOf = (creds) => creds.tunnels.map((t) => t.host);
 
 export class Session {
   /** @param {(state: State) => void} onChange */
   constructor(onChange) {
     this.onChange = onChange;
-    /** @type {State} */
-    this.state = { status: "off", country: "", proxyType: "direct", error: null, fatal: false, stale: false, agents: [], retryAt: null, since: Date.now() };
-    /** @type {hola.Identity | null} */
+    this.state = OFF;
+    /** @type {(hola.Identity & { mintedAt: number }) | null} */
     this.identity = null;
-    /** What is actually carrying traffic, which is not always what was asked for. */
+    /** @type {Promise<hola.Identity> | null} */
+    this.minting = null;
+    /**
+     * Agent lists already fetched, so going back to a country, or switching off
+     * and on, needs nothing from Hola and works even while it blocks us.
+     *
+     * @type {Map<string, { creds: hola.Credentials, at: number }>}
+     */
+    this.known = new Map();
+    /** @type {(Target & { creds: hola.Credentials }) | null} */
     this.serving = null;
-    /** What the user last asked for. Retries aim here, not at what is serving. */
+    /** @type {Target | null} */
     this.wanted = null;
     /** @type {AbortController | null} */
     this.abort = null;
     /** @type {ReturnType<typeof setTimeout> | null} */
     this.retryTimer = null;
-    this.attempt = 0;
-    this.blocks = 0;
-    this.lastRefreshAt = 0;
+    /** @type {{ problem: Problem | null, count: number }} */
+    this.streak = { problem: null, count: 0 };
+    /** Until then Hola refuses this address, so asking for another country is pointless. */
+    this.blockedUntil = 0;
+    this.recoveries = 0;
+    this.recoverAfter = 0;
   }
 
   /**
-   * Connects, or reconnects when the country or proxy type changed. Safe to call
-   * repeatedly with the same settings; it becomes a no-op once connected.
+   * Connects, or moves the tunnel when the target changed. A no-op while already
+   * pursuing the same target, because every settings change ends up here.
    *
-   * @param {import("./settings.js").Settings} settings
+   * @param {Target} settings
    */
-  start(settings) {
-    // Compare against what was asked for, not what is serving. After a switch
-    // that could not happen those differ, and comparing state would restart a
-    // retry that is already in flight and reset its backoff.
-    const sameTarget =
-      this.wanted !== null &&
-      this.wanted.country === settings.country &&
-      this.wanted.proxyType === settings.proxyType;
-    if (sameTarget && this.state.status !== "off") return;
+  start({ country, proxyType }) {
+    const target = { country, proxyType };
+    if (this.wanted !== null && keyOf(this.wanted) === keyOf(target)) return;
 
     this.cancel();
     router.setArmed(true);
-    this.wanted = { country: settings.country, proxyType: settings.proxyType };
-    this.attempt = 0;
-    // `blocks` deliberately survives: a block belongs to the address, not to the
-    // country, so changing target must not reset the escalating cooldown.
+    this.wanted = target;
+
+    const known = this.known.get(keyOf(target));
+    if (known !== undefined && Date.now() - known.at < KNOWN_TTL_MS) {
+      this.adopt(target, known.creds);
+      return;
+    }
 
     // Park traffic rather than serve the country the user just moved away from.
-    // `serving` keeps the old credentials so a switch that cannot happen can put
-    // the working tunnel back instead of leaving nothing.
+    // `serving` stays, so a switch that cannot happen can put it back.
     router.clearRoute();
-
-    this.set({
-      status: "connecting",
-      country: settings.country,
-      proxyType: settings.proxyType,
-      error: null,
-      fatal: false,
-      stale: false,
-      agents: [],
-      retryAt: null,
-    });
+    if (Date.now() < this.blockedUntil) {
+      this.rest("blocked", this.blockedUntil);
+      return;
+    }
+    this.set({ ...OFF, ...target, status: "connecting" });
     this.run();
   }
 
@@ -106,24 +129,43 @@ export class Session {
     this.serving = null;
     this.wanted = null;
     router.setArmed(false);
-    this.set({ status: "off", error: null, fatal: false, stale: false, agents: [], retryAt: null });
+    this.set(OFF);
   }
 
   /**
-   * Re-handshakes without dropping the current tunnel. Rate limited, because the
-   * rotation alarm, the request-error watcher and the popup can all call it.
-   *
-   * @param {string} reason
-   * @param {number} minGapMs
-   * @param {boolean} newIdentity
+   * The user asked for it, so it goes ahead even while a retry is waiting. It is
+   * also the way out when agents refuse an identity Hola itself still accepts,
+   * hence the new one. Not during a block, which is counted on minting them.
    */
-  refresh(reason, minGapMs = 60_000, newIdentity = false) {
-    if (this.state.status === "off") return;
-    if (Date.now() - this.lastRefreshAt < minGapMs) return;
-    console.info(`[zagent] refreshing tunnel: ${reason}`);
-    if (newIdentity) this.identity = null;
+  reconnect() {
+    if (this.wanted === null) return;
     this.cancel();
-    this.attempt = 0;
+    if (Date.now() >= this.blockedUntil) this.retire();
+    if (this.serving === null) this.set({ ...OFF, ...this.wanted, status: "connecting" });
+    this.run();
+  }
+
+  /** Fetches a fresh agent list. Never cuts short a wait that is already running. */
+  refresh() {
+    if (this.state.status !== "on" || this.abort !== null || this.retryTimer !== null) return;
+    this.run();
+  }
+
+  /**
+   * The agents look dead or refuse our credentials. One browser can report that
+   * for every request it makes, so each recovery that did not help doubles the
+   * wait before the next.
+   *
+   * @param {boolean} [credentialsRefused] Certain, not merely suspected.
+   */
+  recover(credentialsRefused = false) {
+    if (this.state.status !== "on" || this.abort !== null || this.retryTimer !== null) return;
+    const now = Date.now();
+    if (now < this.recoverAfter) return;
+    if (now - this.recoverAfter > RECOVER_MAX_MS) this.recoveries = 0;
+    // A fresh key for the same identity was already tried and refused as well.
+    if (credentialsRefused && this.recoveries > 0) this.retire();
+    this.recoverAfter = now + Math.min(RECOVER_BASE_MS * 2 ** this.recoveries++, RECOVER_MAX_MS);
     this.run();
   }
 
@@ -134,142 +176,134 @@ export class Session {
     this.retryTimer = null;
   }
 
-  async run() {
+  run() {
+    const attempt = this.attempt(/** @type {Target} */ (this.wanted));
+    if (!router.hasRoute()) router.holdFor(attempt);
+  }
+
+  /**
+   * Resolves once the outcome has been applied, never before. Parked requests
+   * wait on this, and would otherwise be refused a moment before a failed switch
+   * puts the old tunnel back.
+   *
+   * @param {Target} target
+   */
+  async attempt(target) {
     const controller = new AbortController();
     this.abort = controller;
-    this.lastRefreshAt = Date.now();
     const timer = setTimeout(() => controller.abort(), HANDSHAKE_TIMEOUT_MS);
-
-    const target = this.wanted ?? { country: this.state.country, proxyType: this.state.proxyType };
-    const work = this.connect(controller.signal, target);
-    if (!router.hasRoute()) router.holdFor(work);
-
     try {
-      const creds = await work;
+      const creds = await this.connect(controller.signal, target);
       if (this.abort !== controller) return;
-      router.setRoute(creds.tunnels, creds.authHeader);
-      this.serving = { ...target, creds };
-      this.attempt = 0;
-      this.blocks = 0;
-      this.set({
-        status: "on",
-        country: target.country,
-        proxyType: target.proxyType,
-        error: null,
-        fatal: false,
-        stale: false,
-        agents: creds.tunnels.map((t) => t.host),
-        retryAt: null,
-      });
+      this.abort = null;
+      this.streak = { problem: null, count: 0 };
+      this.blockedUntil = 0;
+      this.known.set(keyOf(target), { creds, at: Date.now() });
+      this.adopt(target, creds);
     } catch (err) {
       if (this.abort !== controller) return;
+      this.abort = null;
       this.fail(err);
     } finally {
       clearTimeout(timer);
-      if (this.abort === controller) this.abort = null;
     }
   }
 
   /**
-   * A tunnel failure usually means the session key is spent, so the identity is
-   * retired and the next attempt starts clean.
-   *
-   * A block is the exception, and it matters. Blocks are counted against the
-   * address on `background_init`, which is the very call minting an identity, so
-   * retiring one during a block means every retry hammers the endpoint doing the
-   * blocking. Hola's own extension mints a single identity and keeps it in three
-   * places forever; this at least stops digging.
-   *
    * @param {AbortSignal} signal
-   * @param {{ country: string, proxyType: import("./settings.js").ProxyType }} target
+   * @param {Target} target
    * @returns {Promise<hola.Credentials>}
    */
   async connect(signal, target) {
-    if (this.identity === null) this.identity = await hola.openIdentity({ signal });
+    const aborted = new Promise((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+    const fetchTunnels = async () => {
+      const identity = await Promise.race([this.identify(), aborted]);
+      return hola.fetchTunnels({ identity, ...target, signal });
+    };
     try {
-      return await hola.fetchTunnels({
-        identity: this.identity,
-        country: target.country,
-        proxyType: target.proxyType,
-        signal,
-      });
+      return await fetchTunnels();
     } catch (err) {
-      if (!(err instanceof hola.HolaError) || err.retryAfterMs === 0) this.identity = null;
-      throw err;
+      const spent = err instanceof hola.HolaError && err.problem === "rejected";
+      if (!spent || !this.retire()) throw err;
+      return fetchTunnels();
     }
-  }
-
-
-  /** @param {unknown} err */
-  fail(err) {
-    const holaErr = err instanceof hola.HolaError ? err : null;
-    const message = err instanceof Error ? err.message : String(err);
-
-    // Agents keep proxying long after Hola's API stops answering, so a failed
-    // handshake is no reason to be left with nothing. Put back whatever was
-    // working before the attempt.
-    if (this.serving !== null && holaErr?.permanent !== true) {
-      router.setRoute(this.serving.creds.tunnels, this.serving.creds.authHeader);
-      const delay = this.nextDelay(holaErr) * (0.75 + Math.random() * 0.5);
-      // The state has to describe what is carrying traffic, not what was asked
-      // for, or the panel reports a country the user is not actually using.
-      this.set({
-        status: "on",
-        country: this.serving.country,
-        proxyType: this.serving.proxyType,
-        agents: this.serving.creds.tunnels.map((t) => t.host),
-        stale: true,
-        error: message,
-        retryAt: Date.now() + delay,
-      });
-      console.warn(`[zagent] could not reach Hola (${message}); still serving ${this.serving.country}, retrying in ${Math.round(delay / 1000)}s`);
-      this.scheduleRetry(delay, true);
-      return;
-    }
-
-    this.serving = null;
-    router.clearRoute();
-    if (holaErr?.permanent === true) {
-      this.set({ status: "error", error: message, fatal: true, stale: false, agents: [], retryAt: null });
-      return;
-    }
-
-    const delay = this.nextDelay(holaErr) * (0.75 + Math.random() * 0.5);
-    this.set({ status: "error", error: message, fatal: false, stale: false, agents: [], retryAt: Date.now() + delay });
-    console.warn(`[zagent] handshake failed (${message}); retrying in ${Math.round(delay / 1000)}s`);
-    this.scheduleRetry(delay, false);
   }
 
   /**
-   * @param {number} delay
-   * @param {boolean} keepServing Leave the current tunnel in place while retrying.
+   * Shared by every attempt and not cancelled with them. Changing country while
+   * the first connection is still opening used to throw away a half-made
+   * identity and mint another.
    */
-  scheduleRetry(delay, keepServing) {
+  identify() {
+    if (this.identity !== null) return Promise.resolve(this.identity);
+    this.minting ??= hola
+      .openIdentity({ signal: AbortSignal.timeout(HANDSHAKE_TIMEOUT_MS) })
+      .then((identity) => (this.identity = { ...identity, mintedAt: Date.now() }))
+      .finally(() => (this.minting = null));
+    return this.minting;
+  }
+
+  /** @returns {boolean} Whether the next attempt may mint a new identity. */
+  retire() {
+    if (this.identity !== null && Date.now() - this.identity.mintedAt < IDENTITY_MIN_AGE_MS) return false;
+    this.identity = null;
+    this.known.clear();
+    return true;
+  }
+
+  /** @param {Target} target @param {hola.Credentials} creds */
+  adopt(target, creds) {
+    router.setRoute(creds.tunnels, creds.authHeader);
+    this.serving = { ...target, creds };
+    this.set({ ...OFF, ...target, status: "on", agents: hostsOf(creds) });
+  }
+
+  /** @param {unknown} err */
+  fail(err) {
+    const problem = err instanceof hola.HolaError ? err.problem : "offline";
+    const retryAt = problem === "banned" ? null : Date.now() + this.nextWait(problem);
+    if (problem === "blocked") this.blockedUntil = retryAt;
+    console.warn(`[zagent] ${problem}: ${err instanceof Error ? err.message : err}`);
+    this.rest(problem, retryAt);
+  }
+
+  /**
+   * Falls back to the tunnel that still works, if there is one, and waits.
+   *
+   * @param {Problem} problem
+   * @param {number | null} retryAt Null when trying again by itself is pointless.
+   */
+  rest(problem, retryAt) {
+    const outcome = { problem, retryAt };
+    if (this.serving !== null) {
+      const { country, proxyType, creds } = this.serving;
+      router.setRoute(creds.tunnels, creds.authHeader);
+      this.set({ status: "on", country, proxyType, agents: hostsOf(creds), stale: true, ...outcome });
+    } else {
+      router.clearRoute();
+      this.set({ ...OFF, ...this.wanted, status: "error", ...outcome });
+    }
+
+    if (retryAt === null) return;
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
-      // `run` reads the target from `wanted`, so a retry needs no state change
-      // beyond clearing the countdown. Touching country here is what let the
-      // panel report a country the tunnel was not using.
-      if (!keepServing) this.set({ status: "connecting", retryAt: null });
-      else this.set({ retryAt: null });
+      this.set({ ...this.state, status: this.serving === null ? "connecting" : "on", retryAt: null });
       this.run();
-    }, delay);
+    }, retryAt - Date.now());
   }
 
-  /** @param {hola.HolaError | null} holaErr */
-  nextDelay(holaErr) {
-    if (holaErr?.retryAfterMs) {
-      const wait = Math.min(holaErr.retryAfterMs * 2 ** this.blocks, BLOCK_MAX_MS);
-      this.blocks++;
-      return wait;
-    }
-    this.blocks = 0;
-    return Math.min(RETRY_BASE_MS * 1.5 ** this.attempt++, RETRY_MAX_MS);
+  /** @param {keyof typeof RETRY} problem */
+  nextWait(problem) {
+    if (this.streak.problem !== problem) this.streak = { problem, count: 0 };
+    const { base, max } = RETRY[problem];
+    return Math.min(base * 2 ** this.streak.count++, max) * (0.75 + Math.random() * 0.5);
   }
 
-  /** @param {Partial<State>} patch */
-  set(patch) {
-    this.state = { ...this.state, ...patch, since: Date.now() };
-    this.onChange(this.state);
+  /** @param {State} state */
+  set(state) {
+    this.state = state;
+    this.onChange(state);
   }
 }

@@ -25,10 +25,12 @@ import { API_HOST } from "./hola.js";
 const DIRECT = { type: "direct" };
 
 /**
- * Live agents answered a CONNECT in 0.5-2.6s when measured. Gecko's own default
- * is 10s, long enough that one dead agent stalls a page load visibly.
+ * How long Firefox skips an agent after it failed, not how long it waits for one,
+ * whatever MDN says. See nsIProtocolProxyService.idl. A short value sends it
+ * back to a dead agent every few seconds. If every agent has failed, Firefox
+ * ignores this and tries them all again.
  */
-const FAILOVER_TIMEOUT_SEC = 5;
+const SKIP_FAILED_AGENT_SEC = 10 * 60;
 
 /**
  * Port 1 needs root to bind, so this is refused immediately and a fail-closed
@@ -69,7 +71,7 @@ export function setRoute(tunnels, authHeader) {
     host: t.host,
     port: t.port,
     proxyAuthorizationHeader: authHeader,
-    failoverTimeout: FAILOVER_TIMEOUT_SEC,
+    failoverTimeout: SKIP_FAILED_AGENT_SEC,
   }));
   if (failClosed) chain.push(null);
   route = chain;
@@ -122,10 +124,13 @@ export function setBypass(hosts) {
  */
 export function decide(details) {
   const host = hostOf(details.url);
-  if (host === null || host === API_HOST) return DIRECT;
-  if (isPrivate(host)) return DIRECT;
-  if (bypass.size !== 0 && isBypassed(host)) return DIRECT;
+  if (host === null || !isTunnelled(host)) return DIRECT;
   return route ?? pending ?? fallback();
+}
+
+/** @param {string} host */
+export function isTunnelled(host) {
+  return host !== API_HOST && !isPrivate(host) && (bypass.size === 0 || !isBypassed(host));
 }
 
 function fallback() {
@@ -192,19 +197,21 @@ function isBypassed(host) {
   return false;
 }
 
-const LOCAL_SUFFIXES = [".local", ".localhost", ".internal", ".home.arpa", ".test"];
+/** `fritz.box` is what the most common router in Germany calls itself. */
+const LOCAL_SUFFIXES = [".local", ".localhost", ".internal", ".home.arpa", ".test", ".fritz.box"];
 
 /**
- * Loopback, link-local and RFC 1918 never belong on a public proxy. That is not
- * a user preference, so it is not part of the bypass list.
+ * Names and addresses that only mean something on the network you are on. An
+ * agent abroad cannot reach them, so tunnelling them only breaks them. That is
+ * not a user preference, so it is not part of the bypass list.
  *
  * @param {string} host
  */
 export function isPrivate(host) {
   const first = host.charCodeAt(0);
   if (first === 91) return isPrivateV6(host.slice(1, -1).toLowerCase());
-  if (first >= 48 && first <= 57) return isPrivateV4(host);
-  if (host === "localhost") return true;
+  if (first >= 48 && first <= 57 && isPrivateV4(host)) return true;
+  if (host.indexOf(".") === -1 || host === "fritz.box") return true;
   for (let i = 0; i < LOCAL_SUFFIXES.length; i++) {
     if (host.endsWith(LOCAL_SUFFIXES[i])) return true;
   }
@@ -226,6 +233,7 @@ function isPrivateV4(host) {
     a === 0 ||
     a === 10 ||
     a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
     (a === 172 && b >= 16 && b <= 31) ||
     (a === 192 && b === 168) ||
     (a === 169 && b === 254)

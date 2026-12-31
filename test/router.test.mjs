@@ -76,6 +76,13 @@ test("isPrivate covers loopback, RFC 1918, link-local and local suffixes", async
     "[fe80::1]",
     "[fd00::1]",
     "[fc00::abcd]",
+    "100.64.0.1",
+    "100.127.255.255",
+    "nas",
+    "fritz.box",
+    "nas.fritz.box",
+    "3dprinter.local",
+    "2nas",
   ]) {
     assert.equal(isPrivate(h), true, `${h} should be private`);
   }
@@ -88,7 +95,10 @@ test("isPrivate covers loopback, RFC 1918, link-local and local suffixes", async
     "11.0.0.1",
     "8.8.8.8",
     "1localhost.example",
-    "notlocalhost",
+    "notlocalhost.example",
+    "notfritz.box",
+    "100.63.0.1",
+    "100.128.0.1",
     "[2001:db8::1]",
     "999.1.1.1",
     "10.0.0",
@@ -110,7 +120,7 @@ test("a live route is one entry per agent, terminated when fail-closed", async (
     host: "zagent417.hola.org",
     port: 22225,
     proxyAuthorizationHeader: AUTH,
-    failoverTimeout: 5,
+    failoverTimeout: 600,
   });
   assert.equal(chain[1].host, "zagent1867.hola.org");
   assert.equal(chain[2], null, "a trailing null stops Gecko falling back to the real connection");

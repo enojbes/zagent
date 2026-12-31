@@ -106,6 +106,7 @@ test("the auth header is basic auth over the templated login", async () => {
 
   const [scheme, payload] = creds.authHeader.split(" ");
   assert.equal(scheme, "basic");
+  assert.equal(Buffer.from(payload, "base64").toString(), `${creds.username}:${creds.password}`);
   assert.equal(
     Buffer.from(payload, "base64").toString(),
     `user-uuid-${IDENTITY.uuid}-is_prem-0:1454e7f2a977`,
@@ -126,20 +127,23 @@ test("each proxy type maps to its own country parameter", async () => {
   }
 });
 
-test("a temporary block asks for a long cooldown, a permanent one is fatal", async () => {
+test("every kind of refusal is told apart", async () => {
   stubFetch([{ body: { blocked: true } }]);
-  await assert.rejects(hola.openIdentity(), (err) => {
-    assert.equal(err.permanent, false);
-    assert.equal(err.retryAfterMs, 300_000, "retrying in seconds would make the block worse");
-    assert.match(err.message, /temporarily blocked/);
-    return true;
-  });
+  await assert.rejects(hola.openIdentity(), { name: "HolaError", problem: "blocked" });
 
   stubFetch([{ body: { blocked: true, permanent: true } }]);
-  await assert.rejects(hola.openIdentity(), (err) => {
-    assert.equal(err.permanent, true);
-    return true;
-  });
+  await assert.rejects(hola.openIdentity(), { name: "HolaError", problem: "banned" });
+
+  stubFetch([{ status: 401, body: {} }]);
+  await assert.rejects(hola.openIdentity(), { name: "HolaError", problem: "rejected" });
+
+  stubFetch([{ status: 429, body: {} }]);
+  await assert.rejects(hola.openIdentity(), { name: "HolaError", problem: "failed" });
+});
+
+test("an answer that is not JSON is still an answer, not a dead network", async () => {
+  globalThis.fetch = async () => new Response("<html>Sign in to the hotel Wi-Fi</html>");
+  await assert.rejects(hola.openIdentity(), { name: "HolaError", problem: "failed" });
 });
 
 test("a block reported by zgettunnels is read as a block, not an empty answer", async () => {
@@ -154,7 +158,7 @@ test("an answer with no usable agent is an error, not an empty tunnel", async ()
   stubFetch([{ body: { ip_list: {}, port: TUNNELS_BODY.port, agent_key: "k" } }]);
   await assert.rejects(
     hola.fetchTunnels({ identity: IDENTITY, country: "zz", proxyType: "direct" }),
-    /no usable tunnel for "zz"/,
+    { name: "HolaError", problem: "empty" },
   );
 });
 

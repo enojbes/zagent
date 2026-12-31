@@ -61,9 +61,26 @@ async function quiesce() {
 await new Promise((resolve) => agent.listen(0, "127.0.0.1", resolve));
 const LIVE_PORT = agent.address().port;
 
-/** Bound then closed, so connecting to it is refused instantly. */
+/**
+ * An agent that insists on credentials for a plain http:// page. Firefox only
+ * volunteers them on a CONNECT, so this is the one path where it has to ask us.
+ * The name has to be Hola's for the extension to answer, hence the DNS pref.
+ */
+const STRICT_HOST = "zagent-test.hola.org";
+/** @type {Record<string, string[]>} Proxy-Authorization of each request, by site. */
+const offered = {};
+const strict = createHttpServer((req, res) => {
+  const site = new URL(req.url).hostname;
+  const auth = req.headers["proxy-authorization"] ?? "(none)";
+  (offered[site] ??= []).push(auth);
+  const welcome = auth !== "(none)" && site !== "refused.invalid";
+  res.writeHead(welcome ? 200 : 407, welcome ? {} : { "Proxy-Authenticate": 'Basic realm="agent"' }).end();
+});
+await new Promise((resolve) => strict.listen(0, "127.0.0.1", resolve));
+
 const scratch = createTcpServer();
 await new Promise((resolve) => scratch.listen(0, "127.0.0.1", resolve));
+/** Bound then closed, so connecting to it is refused instantly. */
 const DEAD_PORT = scratch.address().port;
 await new Promise((resolve) => scratch.close(resolve));
 
@@ -124,7 +141,7 @@ stage();
 
 const firefox = spawn(
   "npx",
-  ["--yes", "web-ext@latest", "run", `--source-dir=${staging}`, "--arg=--headless", "--no-reload", "--no-input"],
+  ["--yes", "web-ext@latest", "run", `--source-dir=${staging}`, `--pref=network.dns.localDomains=${STRICT_HOST}`, "--arg=--headless", "--no-reload", "--no-input"],
   // Detached so it leads its own process group: killing the npx wrapper alone
   // leaves web-ext, and the Firefox it started, running for the rest of the day.
   { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"], detached: true },
@@ -158,6 +175,7 @@ const phases = await Promise.race([
 
 stopFirefox();
 agent.close();
+strict.close();
 collector.close();
 rmSync(staging, { recursive: true, force: true });
 
@@ -192,6 +210,10 @@ const checks = [
   ["Firefox reached the agent, stepping over the dead first entry", during("start", "routed") > 0],
   ['type "https" makes Firefox speak TLS to the agent', first?.firstBytes[0] === 0x16],
   ["it offers the agent hostname as SNI", first?.sni === "localhost"],
+  ["an agent that asks is given the credentials", phases.asked?.status === 200 && offered["asks.invalid"]?.length === 2],
+  ["they are the ones the session holds", offered["asks.invalid"]?.[1]?.toLowerCase() === AUTH.toLowerCase()],
+  ["refused credentials end the request instead of looping", phases.refused?.status !== 200 && offered["refused.invalid"]?.length === 2],
+  ["and are reported to the session once", phases.recoveries === 1],
   ["the Hola API bypasses the tunnel", phases.hola?.outcome === "answered"],
   ["fail-closed refuses the request", phases.failClosed?.outcome !== "answered"],
   ["fail-closed does not fall back to the agent", during("hola", "blocked") === 0],
@@ -234,6 +256,9 @@ function readSni(buf) {
 }
 
 function stage() {
+  const main = path.join(staging, "background", "main.js");
+  writeFileSync(main, `${readFileSync(main, "utf8")}\nexport { session, attachRequestWatchers, detachRequestWatchers };\n`);
+
   const page = path.join(staging, "background", "index.html");
   writeFileSync(
     page,
@@ -273,7 +298,9 @@ setTimeout(() => {
 }
 
 function probeSource() {
+  const [username, password] = Buffer.from(AUTH.split(" ")[1], "base64").toString().split(":");
   return `import * as router from "./router.js";
+import { session, attachRequestWatchers, detachRequestWatchers } from "./main.js";
 
 const COLLECTOR = ${JSON.stringify(COLLECTOR)};
 const CHAIN = [
@@ -313,11 +340,27 @@ async function takeOverProxyListener() {
   return true;
 }
 
+async function askForCredentials(out) {
+  const viaStrictAgent = () => ({ type: "http", host: ${JSON.stringify(STRICT_HOST)}, port: ${strict.address().port} });
+  const { serving, recover } = session;
+  session.serving = { creds: ${JSON.stringify({ username, password })} };
+  out.recoveries = 0;
+  session.recover = () => out.recoveries++;
+  attachRequestWatchers();
+  browser.proxy.onRequest.addListener(viaStrictAgent, { urls: ["http://*.invalid/*"] });
+  out.refused = await attempt("http://refused.invalid/");
+  out.asked = await attempt("http://asks.invalid/");
+  browser.proxy.onRequest.removeListener(viaStrictAgent);
+  detachRequestWatchers();
+  Object.assign(session, { serving, recover });
+}
+
 (async () => {
   const out = {};
   try {
     browser.tabs.create({ url: browser.runtime.getURL("popup/popup.html"), active: false });
     out.listenerAttached = await takeOverProxyListener();
+    await askForCredentials(out);
     router.setArmed(true);
     router.setFailClosed(true);
     router.setBypass([]);

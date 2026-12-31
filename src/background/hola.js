@@ -19,7 +19,14 @@
  *
  * @typedef {object} Credentials
  * @property {Tunnel[]} tunnels
+ * @property {string} username
+ * @property {string} password    The agent key. It belongs to the identity, not the country.
  * @property {string} authHeader  Ready-to-send Proxy-Authorization value.
+ *
+ * @typedef {"failed" | "rejected" | "empty" | "blocked" | "banned"} Problem
+ *   rejected: the session key is spent. empty: no agent for that country and exit
+ *   type, which is an answer rather than a fault. blocked and banned: this address
+ *   is refused, for now or for good. failed: any other answer that is no use.
  */
 
 const CCGI = "https://client.hola.org/client_cgi/";
@@ -35,23 +42,15 @@ const TUNNEL_LIMIT = 3;
  */
 const SEED_EXT_VER = "1.258.48";
 
-/** Hola flags an IP that mints identities in a burst. Hammering it makes that worse. */
-const BAN_COOLDOWN_MS = 5 * 60_000;
-
-/**
- * hola-proxy defaults to the trial ports and so do we: measured against a live
- * tr agent, `direct`, `peer`, `trial` and `trial_peer` all tunnel, while `hola`
- * answers 403 Forbidden Host.
- */
+/** hola-proxy defaults to the trial ports and so do we. */
 const PORT_FIELD = { direct: "trial", pool: "trial", lum: "trial", virt: "trial", peer: "trial_peer" };
 
 export class HolaError extends Error {
-  /** @param {string} message @param {{ permanent?: boolean, retryAfterMs?: number }} [opts] */
-  constructor(message, opts = {}) {
+  /** @param {string} message @param {Problem} [problem] */
+  constructor(message, problem = "failed") {
     super(message);
     this.name = "HolaError";
-    this.permanent = opts.permanent === true;
-    this.retryAfterMs = opts.retryAfterMs ?? 0;
+    this.problem = problem;
   }
 }
 
@@ -60,8 +59,7 @@ export class HolaError extends Error {
  * @returns {Promise<string[]>} Hola country codes, lowercase.
  */
 export async function fetchCountries(signal) {
-  const res = await request(`${CCGI}vpn_countries.json?browser=${BROWSER}`, { method: "GET", signal });
-  const list = await res.json();
+  const list = await request(`${CCGI}vpn_countries.json?browser=${BROWSER}`, { method: "GET", signal });
   if (!Array.isArray(list)) throw new HolaError("vpn_countries.json was not a list");
   return list.filter((c) => typeof c === "string").map((c) => c.toLowerCase());
 }
@@ -75,15 +73,14 @@ export async function fetchCountries(signal) {
  */
 export async function openIdentity({ extVer = SEED_EXT_VER, signal } = {}) {
   const uuid = randomUuidHex();
-  const res = await request(`${CCGI}background_init?uuid=${uuid}`, {
+  const init = await request(`${CCGI}background_init?uuid=${uuid}`, {
     method: "POST",
     signal,
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ login: "1", ver: extVer }).toString(),
   });
-  const init = await res.json();
   throwIfBlocked(init);
-  if (typeof init.key !== "number") throw new HolaError("background_init returned no session key");
+  if (typeof init?.key !== "number") throw new HolaError("background_init returned no session key");
 
   return {
     uuid,
@@ -108,24 +105,23 @@ export async function fetchTunnels({ identity, country, proxyType, signal }) {
     session_key: String(identity.sessionKey),
     is_premium: "0",
   });
-  const res = await request(`${CCGI}zgettunnels?${query}`, { method: "POST", signal });
-  const body = await res.json();
+  const body = await request(`${CCGI}zgettunnels?${query}`, { method: "POST", signal });
   throwIfBlocked(body);
 
   const tunnels = readTunnels(body, proxyType);
-  if (tunnels.length === 0) throw new HolaError(`Hola returned no usable tunnel for "${country}"`);
-  if (typeof body.agent_key !== "string") throw new HolaError("zgettunnels returned no agent key");
+  if (tunnels.length === 0) throw new HolaError(`Hola has no ${proxyType} agent for "${country}"`, "empty");
+  if (typeof body?.agent_key !== "string") throw new HolaError("zgettunnels returned no agent key");
 
-  return { tunnels, authHeader: basicAuth(`user-uuid-${identity.uuid}-is_prem-0`, body.agent_key) };
+  const username = `user-uuid-${identity.uuid}-is_prem-0`;
+  const password = body.agent_key;
+  return { tunnels, username, password, authHeader: basicAuth(username, password) };
 }
 
 /** @param {any} body */
 function throwIfBlocked(body) {
   if (body?.blocked !== true) return;
-  if (body.permanent === true) {
-    throw new HolaError("Hola has permanently blocked this IP address", { permanent: true });
-  }
-  throw new HolaError("Hola has temporarily blocked this IP address", { retryAfterMs: BAN_COOLDOWN_MS });
+  if (body.permanent === true) throw new HolaError("Hola has permanently blocked this IP address", "banned");
+  throw new HolaError("Hola has temporarily blocked this IP address", "blocked");
 }
 
 /**
@@ -165,13 +161,24 @@ function countryParam(country, proxyType) {
 }
 
 /**
+ * Throws a HolaError for any answer that is no use, and lets everything else
+ * through. The caller tells "Hola said no" from "Hola never answered" by that.
+ *
  * @param {string} url
  * @param {RequestInit} init
+ * @returns {Promise<any>}
  */
 async function request(url, init) {
+  const endpoint = url.slice(CCGI.length).split("?")[0];
   const res = await fetch(url, { ...init, credentials: "omit", cache: "no-store" });
-  if (!res.ok) throw new HolaError(`${url.slice(CCGI.length).split("?")[0]} answered ${res.status}`);
-  return res;
+  // Measured: a session key Hola does not recognise is answered with 401.
+  if (!res.ok) throw new HolaError(`${endpoint} answered ${res.status}`, res.status === 401 ? "rejected" : "failed");
+  try {
+    return await res.json();
+  } catch (err) {
+    if (err instanceof SyntaxError) throw new HolaError(`${endpoint} did not answer with JSON`);
+    throw err;
+  }
 }
 
 /** hola-proxy sends a lowercase scheme and Hola's agents accept it; keep it identical. */

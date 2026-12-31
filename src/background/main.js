@@ -13,11 +13,20 @@ import * as hola from "./hola.js";
 import { Session } from "./session.js";
 
 const ALL_URLS = { urls: ["<all_urls>"] };
-const ROTATE_ALARM = "rotate-tunnel";
-const ROTATE_MINUTES = 12 * 60;
+const REFRESH_ALARM = "refresh-agents";
+const REFRESH_MINUTES = 12 * 60;
 const COUNTRY_TTL_MS = 24 * 60 * 60 * 1000;
 
-/** Every agent in the chain unreachable, this many times over, means a stale list. */
+/**
+ * What Firefox reports when an agent itself is gone. The rest of NS_ERROR_PROXY_*
+ * is the agent answering about one site, a 502 for a server that is down, say.
+ */
+const AGENT_GONE = new Set(["NS_ERROR_PROXY_CONNECTION_REFUSED", "NS_ERROR_UNKNOWN_PROXY_HOST"]);
+/**
+ * Errors with two readings. A 403 is a site on Hola's blocklist or an agent that
+ * refuses our credentials. A timeout or a reset is a dead agent or a dead site.
+ */
+const AMBIGUOUS = new Set(["NS_ERROR_PROXY_FORBIDDEN", "NS_ERROR_NET_TIMEOUT", "NS_ERROR_NET_RESET"]);
 const ERROR_BURST = 3;
 const ERROR_WINDOW_MS = 60_000;
 
@@ -28,14 +37,23 @@ let proxyListenerAttached = true;
 let current = settings.DEFAULTS;
 const session = new Session(onStateChange);
 
-let errorCount = 0;
-let errorWindowStart = 0;
-let rotationScheduled = false;
+/** Keys counted towards a burst, see `onRequestError`. */
+let failures = new Set();
+let failuresSince = 0;
+/** Requests already answered with credentials, so a second challenge means they are wrong. */
+const answered = new Set();
+let refreshScheduled = false;
 
-router.holdFor(boot());
+/** Everything the popup asks waits for this, or a quick click would be undone by it. */
+const booted = boot();
+router.holdFor(booted);
 
 async function boot() {
-  await apply(await settings.load());
+  try {
+    await apply(await settings.load());
+  } catch (err) {
+    console.error("[zagent] could not start from the stored settings:", err);
+  }
 }
 
 /** @param {settings.Settings} next */
@@ -48,23 +66,23 @@ async function apply(next) {
     attachProxyListener();
     attachRequestWatchers();
     session.start(next);
-    scheduleRotation();
+    scheduleRefresh();
   } else {
     session.stop();
     detachProxyListener();
     detachRequestWatchers();
-    browser.alarms.clear(ROTATE_ALARM);
-    rotationScheduled = false;
+    browser.alarms.clear(REFRESH_ALARM);
+    refreshScheduled = false;
   }
 
   await applyPrivacy(next);
 }
 
-/** Recreating the alarm restarts its period, so a chatty settings panel could hold rotation off forever. */
-function scheduleRotation() {
-  if (rotationScheduled) return;
-  browser.alarms.create(ROTATE_ALARM, { periodInMinutes: ROTATE_MINUTES });
-  rotationScheduled = true;
+/** Recreating the alarm restarts its period, so a chatty settings panel could hold it off forever. */
+function scheduleRefresh() {
+  if (refreshScheduled) return;
+  browser.alarms.create(REFRESH_ALARM, { periodInMinutes: REFRESH_MINUTES });
+  refreshScheduled = true;
 }
 
 function attachProxyListener() {
@@ -89,39 +107,52 @@ function attachRequestWatchers() {
 function detachRequestWatchers() {
   browser.webRequest.onErrorOccurred.removeListener(onRequestError);
   browser.webRequest.onAuthRequired.removeListener(onProxyAuthRequired);
-  errorCount = 0;
+  failures.clear();
+  answered.clear();
 }
 
 /**
- * Firefox has already failed over across every agent in the chain by the time it
- * reports this, so a burst means the whole tunnel list died, not one agent.
+ * Three failures in a minute start a recovery. An agent that is gone counts every
+ * time. An ambiguous error counts once per site, so a page Hola refuses, webmail
+ * for instance, cannot pass for a dead tunnel however often it retries.
  *
- * @param {{ error?: string }} details
+ * @param {{ error?: string, url: string, requestId: string }} details
  */
-function onRequestError(details) {
-  if (typeof details.error !== "string" || !details.error.startsWith("NS_ERROR_PROXY")) return;
-  if (session.state.status !== "on") return;
+function onRequestError({ error, url, requestId }) {
+  const gone = AGENT_GONE.has(error);
+  if (!gone && !AMBIGUOUS.has(error)) return;
 
   const now = Date.now();
-  if (now - errorWindowStart > ERROR_WINDOW_MS) {
-    errorWindowStart = now;
-    errorCount = 0;
+  if (now - failuresSince > ERROR_WINDOW_MS) {
+    failuresSince = now;
+    failures.clear();
   }
-  if (++errorCount < ERROR_BURST) return;
-  errorCount = 0;
-  session.refresh("agents unreachable");
+  const host = router.hostOf(url);
+  if (!gone && (host === null || !router.isTunnelled(host))) return;
+  failures.add(gone ? requestId : host);
+  if (failures.size < ERROR_BURST) return;
+  failures.clear();
+  session.recover();
 }
 
 /**
- * A 407 from an agent means the credentials died early. Cancelling suppresses
- * Firefox's login prompt, which the user has no password for anyway.
+ * Firefox only attaches our Proxy-Authorization to a CONNECT, so a plain http://
+ * page reaches an agent without it and an agent that checks asks here. A second
+ * challenge for the same request means the credentials are wrong; cancelling
+ * then spares the user a login box for a password they do not have.
  *
- * @param {{ isProxy?: boolean, challenger?: { host: string } }} details
+ * @param {{ isProxy?: boolean, challenger?: { host: string }, requestId: string }} details
  */
-function onProxyAuthRequired(details) {
-  if (details.isProxy !== true) return {};
-  if (!String(details.challenger?.host ?? "").endsWith(".hola.org")) return {};
-  session.refresh("credentials rejected", 10_000);
+function onProxyAuthRequired({ isProxy, challenger, requestId }) {
+  if (isProxy !== true || !String(challenger?.host ?? "").endsWith(".hola.org")) return {};
+  const creds = session.serving?.creds;
+  if (creds !== undefined && !answered.has(requestId)) {
+    if (answered.size > 1_000) answered.clear();
+    answered.add(requestId);
+    return { authCredentials: { username: creds.username, password: creds.password } };
+  }
+  answered.delete(requestId);
+  session.recover(true);
   return { cancel: true };
 }
 
@@ -149,7 +180,7 @@ function onStateChange(state) {
 /** @param {import("./session.js").State} state */
 function paint(state) {
   const badge = { on: state.country.slice(0, 2).toUpperCase(), connecting: "...", error: "!", off: "" }[state.status];
-  const color = { on: "#1f8a45", connecting: "#a06a00", error: "#b3261e", off: "#5f6368" }[state.status];
+  const color = { on: state.stale ? "#a06a00" : "#1f8a45", connecting: "#a06a00", error: "#b3261e", off: "#5f6368" }[state.status];
 
   browser.browserAction.setBadgeText({ text: badge });
   browser.browserAction.setBadgeBackgroundColor({ color });
@@ -161,35 +192,22 @@ function paint(state) {
 }
 
 browser.alarms.onAlarm.addListener((alarm) => {
-  // Refreshes the agent list, deliberately on the same identity. Rotating it
-  // while the address is unchanged unlinks nothing, because Hola correlates on
-  // the address anyway, and every rotation is one more call to the endpoint that
-  // rate-limits us.
-  if (alarm.name === ROTATE_ALARM) session.refresh("scheduled agent refresh", 0);
-
+  if (alarm.name === REFRESH_ALARM) session.refresh();
 });
 
+/** What the popup can ask for. Each is answered with a fresh snapshot. */
+const REQUESTS = {
+  getState: () => void refreshCountries().catch(() => {}),
+  patch: async ({ patch }) => apply(await settings.save(patch)),
+  pin: async ({ code }) => {
+    current = await settings.togglePinned(code);
+  },
+  refresh: () => session.reconnect(),
+};
+
 browser.runtime.onMessage.addListener((msg) => {
-  switch (msg?.type) {
-    case "getState":
-      refreshCountries().catch(() => {});
-      return snapshot();
-    case "patch":
-      return settings.save(msg.patch).then(async (next) => {
-        await apply(next);
-        return snapshot();
-      });
-    case "pin":
-      return settings.togglePinned(msg.code).then(async (next) => {
-        current = next;
-        return snapshot();
-      });
-    case "refresh":
-      session.refresh("requested from the popup", 0);
-      return snapshot();
-    default:
-      return undefined;
-  }
+  if (!Object.hasOwn(REQUESTS, msg?.type)) return undefined;
+  return booted.then(() => REQUESTS[msg.type](msg)).then(snapshot);
 });
 
 async function snapshot() {

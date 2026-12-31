@@ -93,10 +93,10 @@ test("using a country does not pin it", async () => {
   assert.deepEqual((await settings.load()).pinned, [], "the list reflects decisions, not history");
 });
 
-test("the pin list is capped, deduped and survives unrelated saves", async () => {
+test("the pin list is deduped and survives unrelated saves", async () => {
   store.settings = { pinned: ["tr", "tr", "de", "nl", "us", "gr", "jp", "it", "es", "fr", "pl"] };
   const pinned = (await settings.load()).pinned;
-  assert.equal(pinned.length, settings.PINNED_MAX);
+  assert.equal(pinned.length, 10, "the eleventh was a repeat, and nothing is dropped silently");
   assert.equal(new Set(pinned).size, pinned.length, "no duplicates");
 
   await settings.save({ blockWebRTC: false });
@@ -108,6 +108,27 @@ test("a garbage pin list from storage is discarded", async () => {
   assert.deepEqual((await settings.load()).pinned, ["tr", "de"]);
 });
 
+test("changes made at the same moment are all kept", async () => {
+  await Promise.all([
+    settings.save({ country: "de" }),
+    settings.togglePinned("tr"),
+    settings.save({ failClosed: false }),
+    settings.togglePinned("de"),
+  ]);
+  const { country, failClosed, pinned } = await settings.load();
+  assert.deepEqual({ country, failClosed, pinned }, { country: "de", failClosed: false, pinned: ["tr", "de"] });
+});
+
+test("one failed write does not block the ones after it", async () => {
+  const { set } = browser.storage.local;
+  browser.storage.local.set = async () => {
+    throw new Error("disk full");
+  };
+  await assert.rejects(settings.save({ country: "de" }), /disk full/);
+  browser.storage.local.set = set;
+  assert.equal((await settings.save({ country: "nl" })).country, "nl");
+});
+
 test("bypass entries are reduced to bare hostnames", () => {
   assert.deepEqual(
     settings.normalizeBypass([
@@ -115,12 +136,13 @@ test("bypass entries are reduced to bare hostnames", () => {
       "*.bank.example",
       ".cdn.example",
       "https://portal.example/login?a=b",
+      "https://*.wild.example/",
       "intranet:8080",
       "example.com",
       "",
       "   ",
       42,
     ]),
-    ["example.com", "bank.example", "cdn.example", "portal.example", "intranet"],
+    ["example.com", "bank.example", "cdn.example", "portal.example", "wild.example", "intranet"],
   );
 });

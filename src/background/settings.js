@@ -35,9 +35,6 @@ export const SEED_COUNTRIES = Object.freeze([
   "pt", "ro", "ru", "sa", "se", "sg", "sk", "tr", "uk", "us", "ve",
 ]);
 
-/** A pinned list longer than this stops being a shortcut. */
-export const PINNED_MAX = 8;
-
 const KEY = "settings";
 const COUNTRIES_KEY = "countries";
 
@@ -47,15 +44,31 @@ export async function load() {
   return sanitize(stored[KEY]);
 }
 
+let lastWrite = Promise.resolve();
+
+/**
+ * One write at a time. Each is a read, a change and a write, so two quick clicks
+ * could otherwise both start from the same settings and lose one of the changes.
+ *
+ * @param {(current: Settings) => Partial<Settings>} change
+ * @returns {Promise<Settings>}
+ */
+function update(change) {
+  const write = lastWrite.then(async () => {
+    const current = await load();
+    const next = sanitize({ ...current, ...change(current) });
+    await browser.storage.local.set({ [KEY]: next });
+    return next;
+  });
+  lastWrite = write.then(() => {}, () => {});
+  return write;
+}
+
 /**
  * @param {Partial<Settings>} patch
  * @returns {Promise<Settings>}
  */
-export async function save(patch) {
-  const next = sanitize({ ...(await load()), ...patch });
-  await browser.storage.local.set({ [KEY]: next });
-  return next;
-}
+export const save = (patch) => update(() => patch);
 
 /**
  * Pinning is deliberately manual. Ordering the list by what you happened to use
@@ -64,11 +77,10 @@ export async function save(patch) {
  * @param {string} code
  * @returns {Promise<Settings>}
  */
-export async function togglePinned(code) {
-  const current = (await load()).pinned;
-  const pinned = current.includes(code) ? current.filter((c) => c !== code) : [...current, code];
-  return save({ pinned });
-}
+export const togglePinned = (code) =>
+  update(({ pinned }) => ({
+    pinned: pinned.includes(code) ? pinned.filter((c) => c !== code) : [...pinned, code],
+  }));
 
 /** @returns {Promise<{ codes: string[], fetchedAt: number }>} */
 export async function loadCountries() {
@@ -109,7 +121,7 @@ function sanitize(raw) {
     blockWebRTC: v.blockWebRTC !== false,
     noPrediction: v.noPrediction !== false,
     bypass: Array.isArray(v.bypass) ? normalizeBypass(v.bypass) : [],
-    pinned: Array.isArray(v.pinned) ? [...new Set(v.pinned.filter(isCountryCode))].slice(0, PINNED_MAX) : [],
+    pinned: Array.isArray(v.pinned) ? [...new Set(v.pinned.filter(isCountryCode))] : [],
   };
 }
 
@@ -134,8 +146,8 @@ export function normalizeBypass(list) {
     const host = entry
       .trim()
       .toLowerCase()
-      .replace(/^\*?\./, "")
       .replace(/^[a-z]+:\/\//, "")
+      .replace(/^\*?\./, "")
       .replace(/[/:?#].*$/, "");
     if (host.length !== 0 && !out.includes(host)) out.push(host);
   }

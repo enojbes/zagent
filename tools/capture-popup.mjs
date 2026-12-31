@@ -15,10 +15,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
-const OUT = path.join(ROOT, "docs", "img");
-/** Defaults are the pair the README uses; pass names to inspect others. */
+/** The ones the docs use. Naming others writes those to OUT_DIR, or to docs/img without it. */
 const STATES = process.argv.slice(2).length ? process.argv.slice(2) : ["on", "failopen", "switchfail"];
-const SIZE = "340,430";
+const OUT = process.env.OUT_DIR ?? path.join(ROOT, "docs", "img");
+const SIZE = "340,450";
 
 /** Every Firefox this script starts, so none outlive it. */
 const started = new Set();
@@ -71,7 +71,7 @@ for (const state of STATES) {
   const target = path.join(stage, "popup", `${state}.html`);
   writeFileSync(target, settled.get(state));
   await shoot(`${origin}/popup/${state}.html`, path.join(OUT, `popup-${state}.png`));
-  console.log(`docs/img/popup-${state}.png`);
+  console.log(path.join(OUT, `popup-${state}.png`));
 }
 
 server.close();
@@ -144,15 +144,19 @@ function shim() {
     "ae ar at au bd be bg br ca ch cl co cz de dk eg es fi fr gr hk hr hu id ie il in is it jp kr mx nl no nz pl pt ro ru sa se sg sk tr uk us ve".split(" "),
   )};
 const base = { enabled: true, country: "tr", proxyType: "direct", failClosed: true, blockWebRTC: true, noPrediction: true, bypass: [], pinned: ["tr", "de", "us"] };
-const agents = ["zagent417.hola.org"];
+const up = { status: "on", country: "tr", proxyType: "direct", agents: ["zagent417.hola.org"], stale: true };
+const down = { ...up, status: "error", agents: [], stale: false };
 const STATES = {
-  on: { state: { status: "on", country: "tr", agents, error: null, fatal: false, retryAt: null }, settings: base, privateAllowed: true },
-  failopen: { state: { status: "error", country: "tr", agents: [], error: "NetworkError when attempting to fetch resource.", fatal: false, retryAt: Date.now() + 12000 }, settings: { ...base, failClosed: false }, privateAllowed: true },
-  stale: { state: { status: "on", country: "tr", proxyType: "direct", agents, error: "Hola has temporarily blocked this IP address", fatal: false, stale: true, retryAt: Date.now() + 1180000 }, settings: base, privateAllowed: true },
-  switchfail: { state: { status: "on", country: "tr", proxyType: "direct", agents, error: "Hola has temporarily blocked this IP address", fatal: false, stale: true, retryAt: Date.now() + 380000 }, settings: { ...base, country: "de", proxyType: "lum" }, privateAllowed: true },
+  on: { state: { ...up, problem: null, stale: false, retryAt: null }, settings: base },
+  stale: { state: { ...up, problem: "blocked", retryAt: Date.now() + 1180000 }, settings: base },
+  switchfail: { state: { ...up, problem: "blocked", retryAt: Date.now() + 380000 }, settings: { ...base, country: "de" } },
+  empty: { state: { ...up, problem: "empty", retryAt: Date.now() + 600000 }, settings: { ...base, proxyType: "lum" } },
+  failopen: { state: { ...down, problem: "offline", retryAt: Date.now() + 12000 }, settings: { ...base, failClosed: false } },
+  blocked: { state: { ...down, problem: "blocked", retryAt: Date.now() + 280000 }, settings: base },
+  banned: { state: { ...down, problem: "banned", retryAt: null }, settings: base },
 };
 const name = location.hash.slice(1) || "on";
-const snapshot = { ...STATES[name], countries: COUNTRIES };
+const snapshot = { ...STATES[name], countries: COUNTRIES, privateAllowed: true };
 const mem = { lastExit: { ip: "94.101.87.40", country: "TR", agent: "zagent417.hola.org", at: Date.now() - 240000 } };
 globalThis.browser = {
   runtime: { sendMessage: async () => snapshot, onMessage: { addListener() {} } },

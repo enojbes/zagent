@@ -115,7 +115,7 @@ function describe(info) {
 
 function stage() {
   const main = path.join(staging, "background", "main.js");
-  writeFileSync(main, `${readFileSync(main, "utf8")}\nexport { apply, session };\n`);
+  writeFileSync(main, `${readFileSync(main, "utf8")}\nexport { apply, booted, session };\n`);
 
   const page = path.join(staging, "background", "index.html");
   writeFileSync(
@@ -130,7 +130,7 @@ function stage() {
 }
 
 function probeSource() {
-  return `import { apply, session } from "./main.js";
+  return `import { apply, booted, session } from "./main.js";
 import * as router from "./router.js";
 import { DEFAULTS } from "./settings.js";
 
@@ -168,12 +168,13 @@ async function waitForTunnel(ms) {
 (async () => {
   const out = { proxyErrors };
   try {
+    await booted;
     out.baseline = await where();
 
     await apply({ ...DEFAULTS, enabled: true, country: ${JSON.stringify(COUNTRY)}, proxyType: "direct" });
     const chain = await waitForTunnel(60000);
     out.status = session.state.status;
-    out.sessionError = session.state.error;
+    out.sessionError = session.state.problem;
     out.agents = (chain ?? []).filter(Boolean).map((p) => p.host);
     out.terminated = Array.isArray(chain) && chain[chain.length - 1] === null;
     out.tunnelled = out.agents.length === 0 ? null : await where();

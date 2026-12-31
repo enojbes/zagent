@@ -78,9 +78,11 @@ const TUNNELS = {
   port: { direct: 22222, peer: 22223, hola: 22224, trial: 22225, trial_peer: 22226 },
 };
 let handshakes = 0;
+let lists = 0;
 globalThis.fetch = async (url) => {
   const spec = String(url);
   if (spec.includes("background_init")) handshakes++;
+  else lists++;
   return { ok: true, status: 200, json: async () => (spec.includes("background_init") ? INIT : TUNNELS) };
 };
 
@@ -97,9 +99,27 @@ const router = await import("../src/background/router.js");
  * captured once, here, rather than asserted later when it has moved on.
  */
 let afterBoot;
+/** What a click made before the settings were read from disk came to. */
+let impatient;
 
 before(async () => {
+  const { get } = browser.storage.local;
+  let diskAnswers;
+  const slowDisk = new Promise((resolve) => (diskAnswers = resolve));
+  browser.storage.local.get = async (key) => {
+    const answer = await get(key);
+    await slowDisk;
+    return answer;
+  };
   await import("../src/background/main.js");
+  const click = send({ type: "patch", patch: { country: "nl", enabled: true } });
+  browser.storage.local.get = get;
+  await settle();
+  diskAnswers();
+  await click;
+  await settle();
+  impatient = await send({ type: "getState" });
+  await send({ type: "patch", patch: { country: "", enabled: false } });
   await settle();
   afterBoot = { order: [...order], privacy: [...calls.privacy], proxyListeners: listeners.proxy.length };
 });
@@ -121,13 +141,19 @@ test("the proxy listener is attached before settings are read", () => {
   );
 });
 
+test("a click made while Firefox is still starting is not undone by the startup", () => {
+  assert.equal(impatient.settings.country, "nl");
+  assert.equal(impatient.settings.enabled, true);
+  assert.equal(impatient.state.status, "on");
+});
+
 test("a fresh profile ends up off, detached, and with no overrides left set", async () => {
   const state = await send({ type: "getState" });
   assert.equal(state.settings.enabled, false);
   assert.equal(state.settings.country, "", "no country is chosen for you");
   assert.equal(afterBoot.proxyListeners, 0, "nothing to decide while off, so nothing is asked");
   assert.deepEqual(
-    afterBoot.privacy,
+    afterBoot.privacy.slice(0, 2),
     ["webrtc=cleared", "prediction=cleared"],
     "overrides from a previous run are released rather than left behind",
   );
@@ -152,27 +178,47 @@ test("enabling attaches the listeners, applies the overrides and schedules rotat
   assert.ok(calls.icon.some((p) => p.includes("on.svg")), `icon showed ${JSON.stringify(calls.icon)}`);
 });
 
-test("a burst of proxy errors triggers one refresh, a trickle triggers none", async () => {
-  const before = handshakes;
-  const onError = listeners.error[0];
+let nextRequest = 0;
+const failOn = (url, error) => listeners.error[0]({ url, error, requestId: String(nextRequest++) });
 
-  onError({ error: "NS_ERROR_NET_TIMEOUT" });
-  onError({ error: "NS_ERROR_UNKNOWN_HOST" });
+test("errors that say nothing about the tunnel never touch it", async () => {
+  const before = lists;
+  // One webmail tab polling a site Hola refuses.
+  for (let i = 0; i < 20; i++) failOn("https://mail.example/poll", "NS_ERROR_PROXY_FORBIDDEN");
+  // Dead sites, reported by an agent that is alive enough to say so.
+  for (let i = 0; i < 20; i++) failOn(`https://dead${i}.example/`, "NS_ERROR_PROXY_BAD_GATEWAY");
+  // The router at home is not reached through the tunnel at all.
+  for (let i = 0; i < 20; i++) failOn(`http://192.168.1.${i}/`, "NS_ERROR_NET_TIMEOUT");
   await settle();
-  assert.equal(handshakes, before, "errors that are not the proxy's fault are ignored");
-
-  onError({ error: "NS_ERROR_PROXY_CONNECTION_REFUSED" });
-  onError({ error: "NS_ERROR_PROXY_CONNECTION_REFUSED" });
-  await settle();
-  assert.equal(handshakes, before, "two is not yet a burst");
+  assert.equal(lists, before);
 });
 
-test("a 407 from an agent is cancelled rather than shown as a login box", () => {
+test("agents that are gone are replaced after three failures, on the same identity", async () => {
+  const before = lists;
+  failOn("https://a.example/", "NS_ERROR_PROXY_CONNECTION_REFUSED");
+  await settle();
+  assert.equal(lists, before, "with the webmail site above that makes two");
+
+  failOn("https://a.example/", "NS_ERROR_UNKNOWN_PROXY_HOST");
+  await settle();
+  assert.equal(lists, before + 1);
+  assert.equal(handshakes, 1);
+
+  for (let i = 0; i < 30; i++) failOn("https://a.example/", "NS_ERROR_PROXY_CONNECTION_REFUSED");
+  await settle();
+  assert.equal(lists, before + 1, "and not again straight away");
+});
+
+test("an agent that asks for credentials gets them once, then no login box", () => {
   const onAuth = listeners.auth[0];
+  const challenge = { isProxy: true, challenger: { host: "zagent-a.hola.org" }, requestId: "auth-1" };
+  const { username, password } = onAuth(challenge).authCredentials;
+  assert.match(username, /^user-uuid-[0-9a-f]{32}-is_prem-0$/);
+  assert.equal(password, "key-a");
   assert.deepEqual(
-    onAuth({ isProxy: true, challenger: { host: "zagent-a.hola.org" } }),
+    onAuth(challenge),
     { cancel: true },
-    "the user has no password for this, so prompting them is pointless",
+    "asking the user would be pointless, they have no password for this",
   );
   assert.deepEqual(
     onAuth({ isProxy: true, challenger: { host: "corporate.example" } }),

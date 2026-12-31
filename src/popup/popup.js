@@ -38,26 +38,20 @@ const nameOf = (code) => {
 const flagOf = (code) =>
   String.fromCodePoint(...[...toRegion(code)].map((c) => 0x1f1e6 + c.charCodeAt(0) - 65));
 
-/**
- * Measured across Türkiye, the United States, Brazil and Japan in September
- * 2026. Every one of them came out at a hosting provider, so the older warnings
- * about borrowing somebody's home line were describing something that does not
- * happen on the free tier.
- */
+/** From one run over Türkiye, the United States, Brazil and Japan in September 2026. */
 const TYPE_NOTES = {
-  direct: "Hola's own servers. Available for every country tested, and the one to use.",
-  pool: "A second pool of the same. Returns nothing for many countries.",
-  lum: "Named for Bright Data's residential product, but on the free tier it answers with a datacenter address like the rest. Returns nothing for many countries.",
-  peer: "The peer port. Measured identical to Datacenter, same provider and often the same address.",
-  virt: "Rarely populated. Worked for Brazil, returned nothing for Türkiye, the United States and Japan.",
+  direct: "The one to use. It had an exit in all four countries tested.",
+  peer: "Another port on the same kind of server. It had an exit in all four countries tested.",
+  pool: "Had an exit in two of the four countries tested.",
+  lum: "Had an exit in two of the four countries tested. Despite the name, both were datacenters.",
+  virt: "Had an exit in one of the four countries tested.",
 };
-/** Nothing measured here is risky, so nothing is painted as though it were. */
 const PATCHY_TYPES = new Set(["pool", "lum", "virt"]);
 const TYPE_LABELS = {
   direct: "Datacenter",
+  peer: "Peer port",
   pool: "Datacenter pool",
-  lum: "Residential",
-  peer: "Peer",
+  lum: "Residential pool",
   virt: "Virtual pool",
 };
 
@@ -75,6 +69,10 @@ async function init() {
   apply(await browser.runtime.sendMessage({ type: "getState" }));
   wire();
   revealSelected();
+  // Keeps "trying again in 40s" honest while the panel is open.
+  setInterval(() => {
+    if (snapshot.state.retryAt !== null) paintStatus(snapshot.state, snapshot.settings);
+  }, 1_000);
 }
 
 browser.runtime.onMessage.addListener((msg) => {
@@ -127,20 +125,18 @@ function paintStatus(state, settings) {
 
   if (state.status === "on") {
     const agent = state.agents[0] ?? "an agent";
-    const asked = state.country !== settings.country || state.proxyType !== settings.proxyType;
+    const elsewhere = state.country !== settings.country || state.proxyType !== settings.proxyType;
     tone = state.stale ? "wait" : "good";
     title = `Connected · ${nameOf(state.country)}`;
     if (!state.stale) {
       detail = `via ${agent}`;
-    } else if (asked) {
+    } else if (elsewhere) {
       // Saying "connected" while quietly serving a different country than the
       // one selected would be the same lie the status block exists to prevent.
-      detail =
-        `Could not switch to ${nameOf(settings.country)} ${TYPE_LABELS[settings.proxyType] ?? settings.proxyType}, ` +
-        `Hola is unreachable. Still on ${nameOf(state.country)} ${TYPE_LABELS[state.proxyType] ?? state.proxyType} ` +
-        `via ${agent}. Retrying ${whenFrom(state.retryAt)}.`;
+      const place = (at) => (state.country === settings.country ? TYPE_LABELS[at.proxyType] : nameOf(at.country));
+      detail = `Could not switch to ${place(settings)}, so you are still on ${place(state)}. ${explain(state, settings)}`;
     } else {
-      detail = `via ${agent}. Could not reach Hola to refresh; retrying ${whenFrom(state.retryAt)}.`;
+      detail = `via ${agent}. The last check-in with Hola failed. ${explain(state, settings)}`;
     }
   } else if (state.status === "connecting") {
     tone = "wait";
@@ -150,38 +146,38 @@ function paintStatus(state, settings) {
     tone = "bad";
     title = settings.failClosed ? "Traffic blocked" : "Not protected";
     detail = settings.failClosed
-      ? `${explain(state)} Requests fail until a tunnel is up.`
-      : `${explain(state)} Traffic is going out on your own address.`;
+      ? `${explain(state, settings)} Requests fail until a tunnel is up.`
+      : `${explain(state, settings)} Traffic is going out on your own address.`;
   }
 
   el.status.dataset.tone = tone;
   el.statusTitle.textContent = title;
   el.statusDetail.textContent = detail;
 
-  // Retrying through a block is what causes blocks, so only offer it when the
-  // failure is something a retry could plausibly fix.
-  el.retry.hidden = state.status !== "error" || isBlock(state);
+  // Asking again right away cannot lift a block or conjure up an exit.
+  el.retry.hidden = state.status === "connecting" || !["offline", "failed", "rejected", "banned"].includes(state.problem);
 }
 
-/** @param {{ error: string | null }} state */
-function isBlock(state) {
-  return /blocked this IP address/i.test(state.error ?? "");
+/** What went wrong and what happens next, in that order. */
+function explain({ problem, retryAt }, { country, proxyType }) {
+  const again = `Trying again ${whenFrom(retryAt)}.`;
+  switch (problem) {
+    case "offline":
+      return `Hola could not be reached. ${again}`;
+    case "empty":
+      return proxyType === "direct"
+        ? `Hola has no exit in ${nameOf(country)} right now. Pick another country. ${again}`
+        : `Hola has no ${TYPE_LABELS[proxyType]} exit in ${nameOf(country)} right now. Datacenter, under Advanced, is more likely to work. ${again}`;
+    case "blocked":
+      return `Hola has temporarily blocked your address. ${again}`;
+    case "banned":
+      return "Hola has blocked your address for good. A different network is the only way around that.";
+    default:
+      return `Hola answered with an error. ${again}`;
+  }
 }
 
-/** @param {{ error: string | null, fatal: boolean, retryAt: number | null }} state */
-function explain(state) {
-  const reason = isBlock(state)
-    ? state.fatal
-      ? "Hola has permanently blocked this address."
-      : "Hola has temporarily blocked this address."
-    : "Could not reach Hola.";
-  const next = state.fatal
-    ? " Retrying will not help; try again from a different network."
-    : ` Trying again ${whenFrom(state.retryAt)}.`;
-  return reason + next;
-}
-
-/** @param {number | null} at Epoch ms. */
+/** @param {number | null} at Epoch ms, or null once the attempt is under way. */
 function whenFrom(at) {
   const seconds = at === null ? 0 : Math.round((at - Date.now()) / 1000);
   if (seconds <= 1) return "now";
@@ -207,7 +203,7 @@ async function paintExit(state) {
     el.exitValue.textContent = "Exit address not checked";
     return;
   }
-  el.exitValue.textContent = `Seen as ${stored.ip} in ${stored.country}, checked ${ageOf(stored.at)}`;
+  el.exitValue.textContent = `Seen as ${stored.ip} in ${stored.country}, ${ageOf(stored.at)}`;
 }
 
 function ageOf(at) {

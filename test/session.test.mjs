@@ -1,4 +1,4 @@
-import { test, beforeEach } from "node:test";
+import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { Session } from "../src/background/session.js";
 import * as router from "../src/background/router.js";
@@ -20,7 +20,8 @@ globalThis.fetch = async (url) => {
   const spec = String(url);
   requests.push(spec);
   const body = await (spec.includes("background_init") ? onInit : onTunnels)(new URL(spec));
-  return { ok: true, status: 200, json: async () => body };
+  const code = typeof body.status === "number" ? body.status : 200;
+  return { ok: code < 400, status: code, json: async () => body };
 };
 
 const uuidsUsed = () => [
@@ -29,7 +30,12 @@ const uuidsUsed = () => [
 const countriesAsked = () =>
   requests.filter((r) => r.includes("zgettunnels")).map((r) => new URL(r).searchParams.get("country"));
 const initCount = () => requests.filter((r) => r.includes("background_init")).length;
-const settle = () => new Promise((resolve) => process.nextTick(resolve));
+const settle = async () => {
+  for (let i = 0; i < 30; i++) await Promise.resolve();
+};
+const status = (code) => ({ status: code });
+const BLOCKED = { blocked: true, permanent: false };
+const EMPTY = { ip_list: {}, agent_key: "k" };
 
 /** @type {Session} */
 let session;
@@ -42,6 +48,9 @@ beforeEach(() => {
   router.setFailClosed(true);
   session = new Session(() => {});
 });
+
+/** An attempt still under way would schedule a real retry and hold the process open for minutes. */
+afterEach(() => session.stop());
 
 const SETTINGS = { country: "tr", proxyType: "direct" };
 const host = () => router.decide({ url: "https://example.com/" })[0].host;
@@ -106,8 +115,7 @@ test("a failed handshake retries with growing, jittered backoff", async (t) => {
   session.start(SETTINGS);
   await settle();
   assert.equal(session.state.status, "error");
-  assert.match(session.state.error, /network down/);
-  assert.equal(session.state.fatal, false);
+  assert.equal(session.state.problem, "offline");
 
   t.mock.timers.tick(5_000);
   await settle();
@@ -119,32 +127,13 @@ test("a failed handshake retries with growing, jittered backoff", async (t) => {
   assert.equal(session.state.status, "on", "backoff keeps trying until it lands");
 });
 
-test("a tunnel failure retires the identity so the retry starts clean", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  onTunnels = async () => {
-    throw new Error("agent list unavailable");
-  };
-
-  session.start(SETTINGS);
-  await settle();
-  assert.equal(initCount(), 1);
-
-  onTunnels = async () => tunnelsFor("b");
-  t.mock.timers.tick(5_000);
-  await settle();
-
-  assert.equal(initCount(), 2, "the retry mints a fresh session key");
-  assert.equal(uuidsUsed().length, 2);
-  assert.equal(session.state.status, "on");
-});
-
 test("a temporary block waits out its cooldown instead of hammering Hola", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   onInit = async () => ({ blocked: true, permanent: false });
 
   session.start(SETTINGS);
   await settle();
-  assert.match(session.state.error, /temporarily blocked/);
+  assert.equal(session.state.problem, "blocked");
 
   t.mock.timers.tick(60_000);
   await settle();
@@ -211,123 +200,12 @@ test("a permanent block stops the retry loop", async (t) => {
   session.start(SETTINGS);
   await settle();
   assert.equal(session.state.status, "error");
-  assert.equal(session.state.fatal, true);
+  assert.equal(session.state.problem, "banned");
+  assert.equal(session.state.retryAt, null);
 
   t.mock.timers.tick(60 * 60_000);
   await settle();
   assert.equal(requests.length, 1, "no retry was scheduled");
-});
-
-test("refresh is rate limited so an error burst cannot hammer the API", async () => {
-  session.start(SETTINGS);
-  await settle();
-
-  session.refresh("burst");
-  await settle();
-  assert.equal(requests.length, 2, "the rate limit swallows a refresh right after connecting");
-
-  onTunnels = async () => tunnelsFor("b");
-  session.refresh("forced", 0);
-  await settle();
-  assert.equal(session.state.agents[0], "zagent-b.hola.org");
-  assert.equal(initCount(), 1, "a refresh keeps the identity");
-});
-
-test("a scheduled refresh reuses the identity", async () => {
-  session.start(SETTINGS);
-  await settle();
-
-  session.refresh("scheduled agent refresh", 0);
-  await settle();
-  assert.equal(initCount(), 1, "rotating while the address is unchanged unlinks nothing");
-  assert.equal(uuidsUsed().length, 1);
-  assert.equal(countriesAsked().length, 2, "but the agent list is refreshed");
-});
-
-test("an explicit rotation still mints a new identity", async () => {
-  session.start(SETTINGS);
-  await settle();
-
-  session.refresh("rotation", 0, true);
-  await settle();
-  assert.equal(initCount(), 2);
-  assert.equal(uuidsUsed().length, 2);
-});
-
-test("a block does not retire the identity, so retries stop hammering background_init", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  session.start(SETTINGS);
-  await settle();
-  assert.equal(initCount(), 1);
-
-  // Blocks are counted on background_init, so minting a new identity per retry
-  // means every retry lands on the endpoint doing the blocking.
-  onTunnels = async () => ({ blocked: true, permanent: false });
-  session.refresh("agents unreachable", 0);
-  await settle();
-
-  for (let round = 0; round < 3; round++) {
-    t.mock.timers.tick(90 * 60_000);
-    await settle();
-  }
-  assert.equal(initCount(), 1, "still one background_init after several blocked retries");
-  assert.ok(countriesAsked().length > 2, "the retries went to zgettunnels instead");
-});
-
-test("an ordinary tunnel failure still retires the identity", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  session.start(SETTINGS);
-  await settle();
-
-  onTunnels = async () => {
-    throw new Error("agent list unavailable");
-  };
-  session.refresh("failure", 0);
-  await settle();
-  t.mock.timers.tick(30_000);
-  await settle();
-
-  assert.ok(initCount() > 1, "a spent session key is replaced");
-});
-
-
-test("a failed refresh keeps the working tunnel instead of tearing it down", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  session.start(SETTINGS);
-  await settle();
-  assert.equal(host(), "zagent-a.hola.org");
-
-  // Agents keep proxying after Hola's API stops answering, which is exactly the
-  // moment the old code threw away a tunnel that was still carrying traffic.
-  onInit = async () => ({ blocked: true, permanent: false });
-  onTunnels = async () => {
-    throw new Error("should not be reached");
-  };
-  session.refresh("scheduled rotation", 0, true);
-  await settle();
-
-  assert.equal(session.state.status, "on", "still connected");
-  assert.equal(session.state.stale, true, "but flagged as unrefreshed");
-  assert.equal(host(), "zagent-a.hola.org", "traffic still flows through the live agent");
-  assert.ok(session.state.retryAt > Date.now(), "a retry is scheduled");
-});
-
-test("a recovered refresh clears the stale flag", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  session.start(SETTINGS);
-  await settle();
-
-  onInit = async () => ({ blocked: true, permanent: false });
-  session.refresh("rotation", 0, true);
-  await settle();
-  assert.equal(session.state.stale, true);
-
-  onInit = async () => INIT;
-  onTunnels = async () => tunnelsFor("b");
-  t.mock.timers.tick(70 * 60_000);
-  await settle();
-  assert.equal(session.state.stale, false);
-  assert.equal(host(), "zagent-b.hola.org");
 });
 
 test("a switch that cannot happen does not cost you the tunnel you had", async (t) => {
@@ -382,8 +260,8 @@ test("state never reports a country the tunnel is not using", async (t) => {
   const agrees = () => assert.equal(session.state.country, "tr", "state follows the tunnel, not the request");
   agrees();
 
-  // A refresh swallowed by the rate limit used to rewrite state to the request.
-  session.refresh("swallowed", 60_000);
+  // A refresh that had nothing to do used to rewrite state to the request.
+  session.refresh();
   await settle();
   agrees();
 
@@ -420,7 +298,7 @@ test("refreshing keeps the old route serving until the new one lands", async () 
     return tunnelsFor("b");
   };
 
-  session.refresh("rotation", 0);
+  session.refresh();
   await settle();
   assert.equal(host(), "zagent-a.hola.org", "traffic keeps flowing through the live tunnel");
 
@@ -436,4 +314,258 @@ test("stop disarms the router", async () => {
   session.stop();
   assert.equal(session.state.status, "off");
   assert.deepEqual(router.decide({ url: "https://example.com/" }), { type: "direct" });
+});
+
+/** Mocks the clock as well as the timers, for tests that are about elapsed time. */
+const clock = (t) => t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_800_000_000_000 });
+const MINUTE = 60_000;
+
+/** Lets `minutes` pass a second at a time, so chained retries all get to fire. */
+async function pass(t, minutes) {
+  for (let i = 0; i < minutes * 60; i++) {
+    t.mock.timers.tick(1_000);
+    await settle();
+  }
+}
+
+test("an exit type with no agents costs one identity, not one per retry", async (t) => {
+  // 1.0.9 minted twelve in ten minutes here, which is what gets an address blocked.
+  clock(t);
+  onTunnels = async () => EMPTY;
+  session.start({ country: "tr", proxyType: "lum" });
+  await settle();
+  assert.equal(session.state.problem, "empty");
+
+  await pass(t, 60);
+  assert.equal(initCount(), 1);
+  assert.ok(requests.length <= 6, `${requests.length} requests in an hour`);
+});
+
+test("losing the network does not cost an identity", async (t) => {
+  clock(t);
+  session.start(SETTINGS);
+  await settle();
+
+  onTunnels = async () => {
+    throw new TypeError("NetworkError when attempting to fetch resource.");
+  };
+  session.refresh();
+  await pass(t, 30);
+  assert.equal(session.state.problem, "offline");
+  assert.equal(host(), "zagent-a.hola.org", "the tunnel is left in place meanwhile");
+
+  onTunnels = async () => tunnelsFor("b");
+  await pass(t, 10);
+  assert.equal(session.state.stale, false);
+  assert.equal(session.state.problem, null);
+  assert.equal(host(), "zagent-b.hola.org");
+  assert.equal(initCount(), 1);
+});
+
+test("a spent session key is replaced on the spot", async (t) => {
+  clock(t);
+  session.start(SETTINGS);
+  await settle();
+  await pass(t, 11);
+
+  const [spent] = uuidsUsed();
+  onTunnels = async (url) => (url.searchParams.get("uuid") === spent ? status(401) : tunnelsFor("b"));
+  session.refresh();
+  await settle();
+  assert.equal(initCount(), 2);
+  assert.equal(host(), "zagent-b.hola.org");
+  assert.equal(session.state.stale, false);
+});
+
+test("a key refused right after it was minted is not answered with another", async (t) => {
+  clock(t);
+  onTunnels = async () => status(401);
+  session.start(SETTINGS);
+  await pass(t, 9);
+  assert.equal(session.state.problem, "rejected");
+  assert.equal(initCount(), 1);
+});
+
+test("a block is waited out on the identity we already have", async (t) => {
+  clock(t);
+  session.start(SETTINGS);
+  await settle();
+
+  onTunnels = async () => BLOCKED;
+  session.refresh();
+  await pass(t, 180);
+  assert.equal(initCount(), 1);
+  assert.equal(session.state.status, "on", "the tunnel stays up throughout");
+  assert.equal(session.state.stale, true);
+});
+
+test("nothing automatic cuts a block short", async (t) => {
+  clock(t);
+  session.start(SETTINGS);
+  await settle();
+  onTunnels = async () => BLOCKED;
+  session.refresh();
+  await settle();
+  const asked = requests.length;
+
+  session.recover();
+  session.recover(true);
+  session.refresh();
+  session.start({ country: "de", proxyType: "direct" });
+  session.start({ country: "nl", proxyType: "direct" });
+  await settle();
+  assert.equal(requests.length, asked);
+  assert.equal(session.state.country, "tr", "and the working tunnel is what stays");
+  assert.equal(session.state.problem, "blocked");
+
+  onTunnels = async () => tunnelsFor("nl");
+  await pass(t, 7);
+  assert.equal(session.state.country, "nl", "the last country asked for wins once it lifts");
+});
+
+test("asking for it by hand does go ahead during a block, without a new identity", async (t) => {
+  clock(t);
+  session.start(SETTINGS);
+  await settle();
+  await pass(t, 11);
+  onTunnels = async () => BLOCKED;
+  session.refresh();
+  await settle();
+
+  onTunnels = async () => tunnelsFor("b");
+  session.reconnect();
+  await settle();
+  assert.equal(session.state.stale, false);
+  assert.equal(initCount(), 1);
+});
+
+test("reconnecting by hand starts over, but not twice in ten minutes", async (t) => {
+  clock(t);
+  session.start(SETTINGS);
+  await settle();
+  session.reconnect();
+  await settle();
+  assert.equal(initCount(), 1, "the identity is brand new already");
+
+  await pass(t, 11);
+  for (let i = 0; i < 5; i++) {
+    session.reconnect();
+    await settle();
+  }
+  assert.equal(initCount(), 2);
+});
+
+test("going back to a country, or off and on, needs nothing from Hola", async () => {
+  session.start(SETTINGS);
+  await settle();
+  onTunnels = async () => tunnelsFor("de");
+  session.start({ country: "de", proxyType: "direct" });
+  await settle();
+  const asked = requests.length;
+
+  onTunnels = async () => BLOCKED;
+  session.start(SETTINGS);
+  assert.equal(session.state.status, "on");
+  assert.equal(host(), "zagent-a.hola.org");
+
+  session.stop();
+  session.start(SETTINGS);
+  assert.equal(host(), "zagent-a.hola.org");
+  assert.equal(requests.length, asked);
+});
+
+test("an agent list older than twelve hours is fetched again", async (t) => {
+  clock(t);
+  session.start(SETTINGS);
+  await settle();
+  session.stop();
+  t.mock.timers.tick(13 * 60 * MINUTE);
+
+  onTunnels = async () => tunnelsFor("b");
+  session.start(SETTINGS);
+  await settle();
+  assert.equal(host(), "zagent-b.hola.org");
+});
+
+test("changing your mind while connecting does not mint a second identity", async () => {
+  let land;
+  onInit = () => new Promise((resolve) => (land = () => resolve(INIT)));
+  session.start(SETTINGS);
+  await settle();
+  session.start({ country: "de", proxyType: "direct" });
+  await settle();
+  land();
+  await settle();
+
+  assert.equal(initCount(), 1);
+  assert.deepEqual(countriesAsked(), ["de"], "and the abandoned country is never asked for");
+  assert.equal(session.state.country, "de");
+});
+
+test("switching off frees parked requests at once, even with Hola silent", async () => {
+  onInit = () => new Promise(() => {});
+  session.start(SETTINGS);
+  await settle();
+  const parked = router.decide({ url: "https://example.com/" });
+  assert.ok(parked instanceof Promise);
+
+  session.stop();
+  let answer = "still waiting";
+  parked.then((v) => (answer = v));
+  await settle();
+  assert.deepEqual(answer, { type: "direct" });
+});
+
+test("a request parked during a switch that fails gets the old tunnel, not an error", async () => {
+  session.start(SETTINGS);
+  await settle();
+  onTunnels = async () => EMPTY;
+  session.start({ country: "de", proxyType: "virt" });
+  const parked = router.decide({ url: "https://example.com/" });
+  assert.ok(parked instanceof Promise);
+  await settle();
+
+  assert.equal((await parked)[0].host, "zagent-a.hola.org");
+});
+
+test("a permanent block leaves a working tunnel alone", async () => {
+  session.start(SETTINGS);
+  await settle();
+  onTunnels = async () => ({ blocked: true, permanent: true });
+  session.refresh();
+  await settle();
+
+  assert.equal(session.state.status, "on");
+  assert.equal(session.state.problem, "banned");
+  assert.equal(host(), "zagent-a.hola.org");
+});
+
+test("recoveries that do not help get further apart", async (t) => {
+  clock(t);
+  session.start(SETTINGS);
+  await settle();
+  const before = requests.length;
+
+  for (let second = 0; second < 60 * 60; second++) {
+    session.recover();
+    t.mock.timers.tick(1_000);
+    await settle();
+  }
+  assert.ok(requests.length - before <= 6, `${requests.length - before} requests in an hour of constant errors`);
+  assert.equal(initCount(), 1, "a suspicion alone never costs an identity");
+});
+
+test("credentials refused twice are worth a new identity", async (t) => {
+  clock(t);
+  session.start(SETTINGS);
+  await settle();
+  await pass(t, 11);
+
+  session.recover(true);
+  await settle();
+  assert.equal(initCount(), 1, "a fresh key for the same identity comes first");
+  await pass(t, 2);
+  session.recover(true);
+  await settle();
+  assert.equal(initCount(), 2);
 });
